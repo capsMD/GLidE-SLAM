@@ -1,0 +1,39 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+/*
+    Read input texture using sampler at unit 0.
+    bind output texture as image to unit 1.
+    reading from single channel grayscale and write a colored image rgba
+*/
+
+#version 310 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+uniform highp sampler2D uInputTexDisplay;
+layout(binding = 1, rgba8) writeonly uniform highp image2D uOutputImage;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uOutputImage);
+
+    if (p.x >= sz.x || p.y >= sz.y)
+    return;
+
+    float v = texelFetch(uInputTexDisplay, p, 0).r;
+    imageStore(uOutputImage, p, vec4(v, v, v, 1.0));
+}

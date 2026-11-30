@@ -1,0 +1,241 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+/*
+//preComputeShader.comp
+//need high precision for projection, gradients, jacobian/hessian computations (stability/quantization etc.)
+*/
+
+#version 310 es
+
+
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+// Each invocation = one thread = one main() call (here: one map point).
+// Total invocations launched = numWorkGroupsX * local_size_x.
+// How many run truly in parallel depends on the GPU scheduler / hardware (occupancy).
+layout(local_size_x = 64,local_size_y = 1,local_size_z = 1) in;
+
+
+//Uniforms (read-only constant for all invocations)
+uniform mat4  uPose;             //camera pose
+uniform vec4  uK;                //intrinsics (pre-scaled for each level)
+uniform int   uPatchSize;        //size of patch
+uniform int   uLevel;            //current level being processed
+uniform int   uNPoints;          //the number of map points
+uniform sampler2D uRefTexture;   //current level image pyramid
+
+uniform int   uEnableGradFilter;
+uniform float uGradEnergyMin;    // grad. threshold
+
+uniform vec2  uInvTexSize;
+//SSBO bindings (std430 -> standard for SSBOs for alignment of types:
+//vec4 16 bytes, uint 4 bytes, float 4 bytes...
+//Declare SSBO at slot 1,2,3... contains array ot type vec4/uint/float...
+//buffer handle/block name, member of type, and the named variable to access in code
+//access by bufferName.member[i]. ->PointsBuffer.pos[i];
+//input
+layout(std430, binding = 0) readonly  buffer PointsBuffer       { vec4  pos[];   } inMapPoints;
+
+//output
+layout(std430, binding = 1) writeonly buffer ValidBuffer        { uint  Valid[]; } outValid;
+layout(std430, binding = 2) writeonly buffer IBuffer            { float IRef[];  } outI;
+layout(std430, binding = 3) writeonly buffer J0Buffer            { vec4 J[];     } outJ0;
+layout(std430, binding = 4) writeonly buffer J1Buffer            { vec2 J[];     } outJ1;
+layout(std430, binding = 5) writeonly buffer HBuffer            { float H[];     } outH;
+
+// Patch visualization (kept from AFTER)
+layout(std430, binding = 6) writeonly buffer VizPatchBuffer     { vec4 VizPatch[]; } outVizPatch;
+
+
+//helper functions
+//return bilinear interpolation (used for projection etc.)
+float bilinearSample(float u, float v)
+{
+    ivec2 size = textureSize(uRefTexture,0); //sample texture at mip level 0
+    //normalized coords. (divide by size), sample from pixel center therefore add 0.5 from corner
+    vec2 uv = (vec2(u + 0.5, v + 0.5) / vec2(size));
+    return texture(uRefTexture, uv).r; //does filtered sampling, texture has only red channel 32 bit float
+}
+
+
+void main()
+{
+    uint ptIndex = gl_GlobalInvocationID.x;
+
+    //check if out-of-bounds
+    float patchCenter = float(uPatchSize - 1) * 0.5;
+    //safety margin for bilinear interpolation
+    float border      = patchCenter + 2.0;
+
+    //check invocation overflow
+    if (ptIndex >= uint(uNPoints))
+    return;
+
+    // default patch viz
+    if (uLevel == 0)
+    outVizPatch.VizPatch[ptIndex] = vec4(-1.0, -1.0, 0.0, 0.0);
+
+    vec4 ptPos = inMapPoints.pos[ptIndex];   //world pos
+    vec4 ptPosCam = uPose * ptPos;           //wrt to camera
+    float X = ptPosCam.x;
+    float Y = ptPosCam.y;
+    float Z = ptPosCam.z;
+
+    //check point behind camera
+    if (Z <= 0.0)
+    {
+        outValid.Valid[ptIndex] = 0u;
+        return;
+    }
+
+    float fx = uK.x;
+    float fy = uK.y;
+    float cx = uK.z;
+    float cy = uK.w;
+
+    float u = fx * (X / Z) + cx;
+    float v = fy * (Y / Z) + cy;
+
+    ivec2 size = textureSize(uRefTexture,0);
+    float width  = float(size.x);
+    float height = float(size.y);
+
+    if ((u < border) || (v < border) || (u >= (width - border)) || (v >= (height - border)))
+    {
+        outValid.Valid[ptIndex] = 0u;
+        if (uLevel == 0)
+        outVizPatch.VizPatch[ptIndex] = vec4(u, v, 0.0, 0.0);
+        return;
+    }
+
+    //set validity after gradient evaluation of the patch instead
+    //outValid.Valid[ptIndex] = 1u;
+
+    int patchArea = uPatchSize * uPatchSize;
+
+    //set starting index (1D arrays)
+    uint IBase = ptIndex * uint(patchArea); //starting index Intensities
+    uint Hbase = ptIndex * 21u;             //starting index Hessians
+
+    //create Hessian matrix and clear all elements
+    float H[21];
+    for (int i = 0; i < 21; ++i) H[i] = 0.0;
+
+    //accumulator for gradient energy
+    float gradEnergy = 0.0;
+
+    //used for jacobian
+    float invZ = 1.0 / Z;
+    float invZ2 = invZ * invZ;
+
+    //Patch processing
+    for (int dy = 0; dy < uPatchSize; ++dy)
+    {
+        for(int dx = 0; dx < uPatchSize; ++dx)
+        {
+            uint pIdx = uint(dy * uPatchSize + dx);
+
+            //the patch is centered at the point, so need to offset from center
+            float uk = u + float(dx) - patchCenter;
+            float vk = v + float(dy) - patchCenter;
+
+            //sample reference image intensity
+            //inline bilinearSample
+            float I = texture(uRefTexture, vec2((uk + 0.5) * uInvTexSize.x, (vk + 0.5) * uInvTexSize.y)).r;
+            //float I = bilinearSample(uk, vk);
+
+            //compute gradient
+            //horizontal and vertical gradients
+
+            float gxUk01 = texture(uRefTexture, vec2((uk + 1.5) * uInvTexSize.x, (vk + 0.5) * uInvTexSize.y)).r;
+            float gxUk02 = texture(uRefTexture, vec2((uk - 0.5) * uInvTexSize.x, (vk + 0.5) * uInvTexSize.y)).r;
+            float gyVk01 = texture(uRefTexture, vec2((uk + 0.5) * uInvTexSize.x, (vk + 1.5) * uInvTexSize.y)).r;
+            float gyVk02 = texture(uRefTexture, vec2((uk + 0.5) * uInvTexSize.x, (vk - 0.5) * uInvTexSize.y)).r;
+
+            float gx = 0.5 * (gxUk01 - gxUk02);
+            float gy = 0.5 * (gyVk01 - gyVk02);
+
+            //float gx = 0.5 * (bilinearSample(uk + 1.0, vk) - bilinearSample(uk - 1.0, vk));
+            //float gy = 0.5 * (bilinearSample(uk, vk + 1.0) - bilinearSample(uk, vk - 1.0));
+
+            //accmulate energy
+            gradEnergy += gx * gx + gy * gy;
+
+            //write to output pixel intensity
+            outI.IRef[IBase + uint(pIdx)] = I;
+
+            //build Jacobian matrix
+            float J0 = gx * fx * invZ;
+            float J1 = gy * fy * invZ;
+            float J2 = -(gx * fx * X + gy * fy * Y) * invZ2;
+            float J3 = -gx * fx * X * Y * invZ2 - gy * fy * (1.0 + Y * Y * invZ2);
+            float J4 =  gx * fx * (1.0 + X * X * invZ2) + gy * fy * X * Y * invZ2;
+            float J5 = (-gx * fx * Y + gy * fy * X) * invZ;
+
+            //write to output, 1 vec4 and 1 vec2, 
+            uint JBase = (IBase + uint(pIdx));
+            outJ0.J[JBase].x = J0;
+            outJ0.J[JBase].y = J1;
+            outJ0.J[JBase].z = J2;
+            outJ0.J[JBase].w = J3;
+            outJ1.J[JBase].x = J4;
+            outJ1.J[JBase].y = J5;
+
+            H[0]  += J0 * J0;
+            H[1]  += J0 * J1;
+            H[2]  += J0 * J2;
+            H[3]  += J0 * J3;
+            H[4]  += J0 * J4;
+            H[5]  += J0 * J5;
+
+            H[6]  += J1 * J1;
+            H[7]  += J1 * J2;
+            H[8]  += J1 * J3;
+            H[9]  += J1 * J4;
+            H[10] += J1 * J5;
+
+            H[11] += J2 * J2;
+            H[12] += J2 * J3;
+            H[13] += J2 * J4;
+            H[14] += J2 * J5;
+
+            H[15] += J3 * J3;
+            H[16] += J3 * J4;
+            H[17] += J3 * J5;
+
+            H[18] += J4 * J4;
+            H[19] += J4 * J5;
+
+            H[20] += J5 * J5;
+        }
+    }
+
+    uint isValid = 1u;
+
+    if (uEnableGradFilter != 0)
+    {
+        float Emean = gradEnergy / float(patchArea); // normalize
+        if (Emean < uGradEnergyMin)
+        isValid = 0u;
+    }
+
+    outValid.Valid[ptIndex] = isValid;
+
+    if (uLevel == 0)
+    outVizPatch.VizPatch[ptIndex] = vec4(u, v, float(isValid), 0.0);
+
+    for (int i = 0; i < 21; ++i)
+    outH.H[Hbase + uint(i)] = H[i];
+}

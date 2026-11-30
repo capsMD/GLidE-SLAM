@@ -1,0 +1,190 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+#version 310 es
+
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+//trackStatusShader.comp
+//Track shader for updating point status for latest (last good) pose
+
+// Each invocation = one thread = one main() call (here: one map point).
+// Total invocations launched = numWorkGroupsX * local_size_x.
+// How many run truly in parallel depends on the GPU scheduler / hardware (occupancy).
+layout(local_size_x = 64,local_size_y = 1,local_size_z = 1) in;
+
+
+//Uniforms (read-only constant for all invocations)
+uniform vec4        uK;                 //intrinsics (pre-scaled for each level)
+uniform int         uPatchSize;         //size of patch
+uniform int         uNPoints;           //the number of map points
+uniform float       uHuberK;            //used for huber weighting
+uniform sampler2D   uNewTexture;        //current level image pyramid
+uniform vec2        uInvTexSize;
+uniform float        uRejectThreshold;   //reject if MSE > threshold
+//SSBO bindings (std430 -> standard for SSBOs for alignment of types:
+//vec4 16 bytes, uint 4 bytes, float 4 bytes...
+//Declare SSBO at slot 1,2,3... contains array ot type vec4/uint/float...
+//buffer handle/block name, member of type, and the named variable to access in code
+//access by bufferName.member[i]. ->PointsBuffer.pos[i];
+//input
+layout(std430, binding = 0) readonly buffer PointsBuffer       {vec4   pos[];  } inMapPoints;
+layout(std430, binding = 1) readonly buffer RefValidBuffer     {uint   Valid[];} inValid;
+layout(std430, binding = 2) readonly buffer IBuffer            {float  IRef[]; } inI;
+
+//struct PointStatusData{float chi2; float valid; float u; float v;};
+layout(std430, binding = 5) writeonly buffer PointStatusBuffer    {vec4 data[];  } outPointStatus;
+
+struct PoseState{mat4 Tcw; uint poseState;};
+layout(std430, binding = 7) readonly buffer PoseBuffer         {PoseState  pose;} inOutPose;
+
+
+void invalidatePoint(uint i)
+{
+    outPointStatus.data[i].x = -1.0;
+    outPointStatus.data[i].y = -1.0;
+    outPointStatus.data[i].z = 0.0;
+    outPointStatus.data[i].w = 0.0;
+}
+
+void main()
+{
+    //Variables assignment
+    uint ptIndex = gl_GlobalInvocationID.x;
+
+    //check invocation overflow
+    if(ptIndex >= uint(uNPoints))
+    {
+        return;
+    }
+
+    uint poseState = inOutPose.pose.poseState;
+    if(poseState == 3u) // ultimate abort,
+    {
+        invalidatePoint(ptIndex);
+        return;
+    }
+
+
+    ivec2 size = textureSize(uNewTexture,0); //sample texture at mip level 0
+    uint patchSizeU = uint(uPatchSize);
+    int  patchSizeI = uPatchSize;
+    float patchCenter = float(patchSizeI - 1) * 0.5;
+    uint patchArea = patchSizeU * patchSizeU;
+
+    //safety margin for bilinear interpolation
+    float border      = patchCenter + 2.0;
+    float huberK = uHuberK;
+
+    //also check if RevValidBuffer?
+    //(previous levels might set to invalid)
+    if(inValid.Valid[ptIndex] == 0u)
+    {
+        invalidatePoint(ptIndex);
+        return;
+    }
+
+    //project point to camera pose space
+    vec4 ptPos = inMapPoints.pos[ptIndex];   //world pos
+
+    vec4 ptPosCam = inOutPose.pose.Tcw * ptPos;   //wrt to camera
+
+    float X = ptPosCam.x;
+    float Y = ptPosCam.y;
+    float Z = ptPosCam.z;
+
+    //check point behind camera
+    if(Z <= 0.0)
+    {
+        invalidatePoint(ptIndex);
+        return;
+    }
+
+    //project point to u,v image space
+    float fx = uK.x;
+    float fy = uK.y;
+    float cx = uK.z;
+    float cy = uK.w;
+    float uc = -1.0;
+    float vc = -1.0;
+    //original point projection
+    float u0 = fx * (X / Z) + cx;
+    float v0 = fy * (Y / Z) + cy;
+
+    float mseFull = 0.0;
+    bool valid = true;
+
+    // corrected center (du and dv are 0 if no alignment search is done)
+    uc = u0;
+    vc = v0;
+
+    if (uc < border || vc < border || uc >= float(size.x) - border || vc >= float(size.y) - border)
+    {
+        invalidatePoint(ptIndex);
+        outPointStatus.data[ptIndex].x = uc;
+        outPointStatus.data[ptIndex].y = vc;
+        return;
+    }
+
+
+    //starting index of patch in buffer (stores all patches flat)
+    uint IBase = ptIndex * uint(patchArea);
+
+    float chi2 = 0.0;
+    float rawSSE = 0.0;
+
+    for(int y = 0; y < patchSizeI; ++y)
+    {
+        for(int x = 0; x < patchSizeI; ++x)
+        {
+            //stride index through patch
+            uint pIdx = uint(y) * patchSizeU + uint(x);
+            //reference image pixel intensity
+            float IRef = inI.IRef[IBase + pIdx];
+
+            //get current image pixel intensity
+            float ux = uc + float(x) - patchCenter;
+            float vx = vc + float(y) - patchCenter;
+
+            float INew = texture(uNewTexture,vec2((ux + 0.5) * uInvTexSize.x,(vx + 0.5) * uInvTexSize.y)).r;
+
+            float residual = IRef - INew;
+            rawSSE += residual * residual;
+            float aResidual = abs(residual);
+            float w = (aResidual <= huberK) ? 1.0 : (huberK / aResidual);
+
+            chi2 += w * residual * residual;
+        }
+    }
+
+    mseFull = rawSSE / float(patchArea);
+    if (mseFull > uRejectThreshold)
+        valid = false;
+
+    if (!valid)
+    {
+        invalidatePoint(ptIndex);
+        outPointStatus.data[ptIndex].x = uc;
+        outPointStatus.data[ptIndex].y = vc;
+        return;
+    }
+
+    outPointStatus.data[ptIndex].x = uc;
+    outPointStatus.data[ptIndex].y = vc;
+    outPointStatus.data[ptIndex].z = (valid) ? 1.0 : 0.0;
+    outPointStatus.data[ptIndex].w = mseFull;
+
+    return;
+
+}

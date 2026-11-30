@@ -1,0 +1,373 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+#version 310 es
+precision highp float;
+precision highp int;
+
+
+//trackSolveShader.comp
+//Solve for pose:
+//There are three main states that determine tracking (also trackShader and redTrackShader):
+//1) continue
+//2) skip iterations-> go to next level
+//3) abort completely (track failed)
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+uniform int   uPatchSize;
+uniform int   uIteration;
+uniform int   uMinMeasurements;   // e.g. 48
+uniform int   uIsLastIteration;        // 0/1 (CPU sets: iteration==maxIters-1)
+uniform uint  uMaxDivergenceCount;
+uniform float uEpsNorm;           // e.g. 1e-4
+
+// Reduced per-iteration outputs (single element)
+layout(std430, binding = 6) readonly buffer BLevelBuffer    { vec4  BLevel[];   } inB;
+
+// Precomputed Hessian for this level (packed 21 floats)
+layout(std430, binding = 3) readonly buffer HLevelBuffer { float H[21]; } inH;
+
+
+
+// Per-level state (one instance reused per level)
+layout(std430, binding = 2) buffer TrackStateBuffer
+{
+    mat4  bestPose;        // pose that produced bestChi
+    float bestChi;         // min chiMean so far
+    float levelStartChi;   // chiMean at iter 0
+    float lastChi;         // last chiMean
+    float lastDeltaNorm;   // last |delta|
+    uint  divergeCount;    // consecutive non-improving
+    uint  stop;            // 1 => stop updating pose
+    uint  hadValid;        // 1 => at least one valid iter happened
+    uint  bestValidPts;    // validPts at bestChi
+    uint  failed;          // 1 => failure (singular/NaN/too few meas)
+    uint  anyAccepted;
+    uint  _pad1;
+    uint  _pad2;
+} state;
+
+layout(std430, binding = 1) buffer TrackGlobalStateBuffer
+{
+    mat4  bestPose;
+    float bestChi;
+    float levelStartChi;
+    float lastChi;
+    float lastDeltaNorm;
+    uint  divergeCount;
+    uint  stop;
+    uint  hadValid;
+    uint  bestValidPts;
+    uint  failed;
+    uint  anyAccepted;
+    uint  _pad1;
+    uint  _pad2;
+} gstate;
+
+// Current pose lives on GPU
+//layout(std430, binding = 0) buffer PoseBuffer { mat4 Tcw; } inOutPose;
+
+struct PoseState{mat4 Tcw; uint state;};
+layout(std430, binding = 7) buffer PoseBuffer         {PoseState  pose;} inOutPose;
+
+
+float A6(int r, int c, float A[36]) { return A[r*6 + c]; }
+void  SA6(int r, int c, float v, inout float A[36]) { A[r*6 + c] = v; }
+
+void unpackH(out float A[36])
+{
+    // Upper-triangle packed row-major: (0,0..5),(1,1..5),...,(5,5)
+    int k = 0;
+    for (int i = 0; i < 6; ++i)
+    {
+        for (int j = i; j < 6; ++j)
+        {
+            float v = inH.H[k++];
+            SA6(i,j,v,A);
+            SA6(j,i,v,A);
+        }
+    }
+}
+
+bool choleskySolve6(in float A[36], in float b[6], out float x[6])
+{
+    // A = L * L^T
+    float L[36];
+    for (int i=0;i<36;++i) L[i]=0.0;
+
+    const float eps = 1e-10;
+
+    for (int i = 0; i < 6; ++i)
+    {
+        for (int j = 0; j <= i; ++j)
+        {
+            float sum = A6(i,j,A);
+            for (int k = 0; k < j; ++k)
+            sum -= L[i*6+k] * L[j*6+k];
+
+            if (i == j)
+            {
+                if (sum <= eps) return false;
+                L[i*6+i] = sqrt(sum);
+            }
+            else
+            {
+                float d = L[j*6+j];
+                if (d <= eps) return false;
+                L[i*6+j] = sum / d;
+            }
+        }
+    }
+
+    // forward: L y = b
+    float y[6];
+    for (int i = 0; i < 6; ++i)
+    {
+        float sum = b[i];
+        for (int k = 0; k < i; ++k) sum -= L[i*6+k] * y[k];
+        float d = L[i*6+i];
+        if (d <= eps) return false;
+        y[i] = sum / d;
+    }
+
+    // back: L^T x = y
+    for (int i = 5; i >= 0; --i)
+    {
+        float sum = y[i];
+        for (int k = i+1; k < 6; ++k) sum -= L[k*6+i] * x[k];
+        float d = L[i*6+i];
+        if (d <= eps) return false;
+        x[i] = sum / d;
+    }
+    return true;
+}
+
+mat3 skew(vec3 w)
+{
+    return mat3(
+    0.0, -w.z,  w.y,
+    w.z,  0.0, -w.x,
+    -w.y,  w.x,  0.0
+    );
+}
+
+mat4 se3exp(vec3 w, vec3 v)
+{
+    float th = length(w);
+    mat3 I = mat3(1.0);
+    mat3 W = skew(w);
+    mat3 W2 = W * W;
+
+    mat3 R = I;
+    mat3 V = I;
+
+    if (th > 1e-8)
+    {
+        float s_over_th   = sin(th) / th;
+        float one_mc_over = (1.0 - cos(th)) / (th*th);
+        float th_ms_over  = (th - sin(th)) / (th*th*th);
+
+        R = I + s_over_th * W + one_mc_over * W2;
+        V = I + one_mc_over * W + th_ms_over  * W2;
+    }
+    else
+    {
+        R = I + W;
+        V = I + 0.5 * W + (1.0/6.0) * W2;
+    }
+
+    vec3 t = V * v;
+
+    mat4 T = mat4(1.0);
+    T[0][0]=R[0][0]; T[1][0]=R[0][1]; T[2][0]=R[0][2];
+    T[0][1]=R[1][0]; T[1][1]=R[1][1]; T[2][1]=R[1][2];
+    T[0][2]=R[2][0]; T[1][2]=R[2][1]; T[2][2]=R[2][2];
+    T[3][0]=t.x;     T[3][1]=t.y;     T[3][2]=t.z;
+    return T;
+}
+
+bool finite1(float v) { return !(isnan(v) || isinf(v)); }
+
+void setContinueState()
+{
+    inOutPose.pose.state = 1u;
+}
+
+void setAbortState()
+{
+    inOutPose.pose.state = 3u;
+}
+
+void setStopLevelState()
+{
+    inOutPose.pose.state = 2u;
+}
+
+void main()
+{
+    if (uIteration == 0)
+    {
+        state.divergeCount  = 0u;
+        state.levelStartChi = 0.0;
+        state.lastChi       = 0.0;
+        state.lastDeltaNorm = 0.0;
+    }
+
+    uint poseState = inOutPose.pose.state;
+    if((poseState == 3u) || (poseState == 2u))
+    {
+        return;
+    }
+
+
+
+    //number of valid points for the level
+    uint validPts = uint(inB.BLevel[1].z);
+    int patchArea = uPatchSize * uPatchSize;
+
+    //number of valid pixels for the level
+    int nMeas = int(validPts) * patchArea;
+
+    //not enough valid pixels for the level
+    if (nMeas < uMinMeasurements)
+    {
+        setAbortState();
+        return;
+    }
+
+    //error too high for the level
+    float chiMean = inB.BLevel[1].w / float(nMeas);
+    if (!finite1(chiMean))
+    {
+        setAbortState();
+        return;
+    }
+
+    //register last valid chi
+    float previousChi = state.lastChi;
+    if (uIteration == 0)
+    {
+        state.levelStartChi = chiMean;
+        previousChi = chiMean;
+    }
+
+    float chiImprove = 0.0;
+    if(previousChi > 1e-12)
+    {
+        chiImprove = (previousChi - chiMean)/previousChi;
+
+    }
+
+    state.lastChi = chiMean;
+
+
+    mat4 poseBefore = inOutPose.pose.Tcw;
+
+    // converging
+    if (chiMean < state.bestChi)
+    {
+        state.bestChi       = chiMean;
+        state.bestPose      = poseBefore;
+        state.bestValidPts  = validPts;
+        state.divergeCount  = 0u;
+    }
+    //diverging, count consecutive divergencies
+    else
+    {
+        state.divergeCount++;
+        if (state.divergeCount >= uMaxDivergenceCount)
+        {
+            inOutPose.pose.Tcw = state.bestPose; // rollback
+            if (state.hadValid != 0u)
+                gstate.anyAccepted = 1u;
+            setStopLevelState(); //skip further iterations, go to next level
+            return;
+        }
+    }
+
+    // build b
+    float b[6];
+    b[0] = inB.BLevel[0].x;
+    b[1] = inB.BLevel[0].y;
+    b[2] = inB.BLevel[0].z;
+    b[3] = inB.BLevel[0].w;
+    b[4] = inB.BLevel[1].x;
+    b[5] = inB.BLevel[1].y;
+
+    // unpack H
+    float Hfull[36];
+    unpackH(Hfull);
+
+    // diag guard (like your CPU)
+    float minDiag = min(min(min(min(min(Hfull[0], Hfull[7]), Hfull[14]), Hfull[21]), Hfull[28]), Hfull[35]);
+    if (minDiag < 1e-6)
+    {
+        setAbortState();
+        return;
+    }
+
+    // solve
+    float delta[6];
+    bool ok = choleskySolve6(Hfull, b, delta);
+    if (!ok)
+    {
+        setAbortState();
+        return;
+    }
+
+    // finite check + norm
+    float deltaNorm = 0.0;
+    for (int i=0;i<6;++i)
+    {
+        if (!finite1(delta[i]))
+        {
+            setAbortState();
+            return;
+        }
+        deltaNorm += delta[i]*delta[i];
+    }
+    deltaNorm = sqrt(deltaNorm);
+    state.lastDeltaNorm = deltaNorm;
+
+    state.hadValid = 1u;
+
+
+    // ordering: xi = [delta(3..5), delta(0..2)]
+    vec3 w = vec3(delta[3], delta[4], delta[5]); // omega
+    vec3 v = vec3(delta[0], delta[1], delta[2]); // v
+
+    mat4 dT = se3exp(w, v);
+
+
+    //check that pose barely changed
+    // Tcw = Tcw * se3exp(xi)
+    inOutPose.pose.Tcw = inOutPose.pose.Tcw * dT;
+    gstate.anyAccepted = 1u;
+    if (deltaNorm < uEpsNorm)
+    {
+        gstate.anyAccepted = 1u;
+        setStopLevelState();
+        return;
+    }
+
+    // On last iter, force commit bestPose
+    if (uIsLastIteration != 0)
+    {
+        if (state.hadValid != 0u)
+        {
+            inOutPose.pose.Tcw = state.bestPose;
+            gstate.anyAccepted = 1u;
+        }
+        return;
+    }
+}

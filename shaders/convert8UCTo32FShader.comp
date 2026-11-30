@@ -1,0 +1,60 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+/*
+This shader converts a single-channel 8-bit grayscale texture to a
+32-bit floating-point single-channel image (R32F).
+
+If undistortion is enabled, it maps the output pixels using the
+undistortion map to sample the corresponding source pixels.
+*/
+
+#version 310 es
+precision highp float;
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+uniform highp sampler2D uInputTexture;   // raw distorted R8
+uniform highp sampler2D uUndistMap;      // RG32F: src pixel coords (distorted) per dest pixel
+uniform int uUseUndistort;
+
+layout(binding = 1, r32f) writeonly uniform highp image2D outputImage;
+
+void main()
+{
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz  = textureSize(uInputTexture, 0);
+    if (pix.x >= sz.x || pix.y >= sz.y) return;
+
+    float v;
+
+    if (uUseUndistort == 0)
+    {
+        v = texelFetch(uInputTexture, pix, 0).r;
+    }
+    else
+    {
+        vec2 src = texelFetch(uUndistMap, pix, 0).rg;
+
+        if (src.x < 0.0 || src.y < 0.0 || src.x > float(sz.x - 1) || src.y > float(sz.y - 1))
+        {
+            v = 0.0;
+        }
+        else
+        {
+            vec2 uv = (src + vec2(0.5)) / vec2(sz);
+            v = texture(uInputTexture, uv).r; // requires m_sourceTextureR8 MIN/MAG = GL_LINEAR
+        }
+    }
+
+    imageStore(outputImage, pix, vec4(v, 0.0, 0.0, 1.0));
+}

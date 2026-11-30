@@ -1,0 +1,7 @@
+GLidE-SLAM is distributed under the GNU General Public License version 3.
+See LICENSE for the complete license text.
+
+GLidE-SLAM extends ORB-SLAM2. Original copyright and license notices are
+preserved in the relevant files. Bundled third-party components retain their
+own copyright notices and licenses; see Thirdparty/DBoW2/LICENSE.txt and
+Thirdparty/g2o/license-bsd.txt.

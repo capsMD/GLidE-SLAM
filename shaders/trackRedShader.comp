@@ -1,0 +1,96 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+/*
+
+This shader aggregates per-point b to per level b
+
+*/
+
+#version 310 es
+precision highp float;
+precision highp int;
+
+//trackRedShader.comp
+//Reduce B's to per-level
+
+// cap<=1000: one workgroup covers 256*4 = 1024 points => dispatch(1,1,1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+uniform uint uNPoints;
+
+// Inputs (per-point)
+layout(std430, binding = 5) readonly buffer BBuffer    { vec4  B[];   } inB;
+layout(std430, binding = 6) writeonly buffer BLevelBuffer    { vec4  B[];    } outBLevel;
+struct PoseState{mat4 Tcw; uint poseState;};
+layout(std430, binding = 7) readonly buffer PoseBuffer         {PoseState  pose;} inOutPose;
+
+shared vec4  sharedB0[256];
+shared vec4  sharedB1[256];
+
+void main()
+{
+    uint poseState = inOutPose.pose.poseState;
+
+    if((poseState == 3u) || (poseState == 2u))
+    {
+        return;
+    }
+
+    const uint workgroupSize   = 256u;
+    const uint pointsPerThread = 4u;
+
+    uint threadID = gl_LocalInvocationID.x;
+    uint gid      = gl_WorkGroupID.x;
+
+    vec4  b0_local   = vec4(0.0);
+    vec4  b1_local   = vec4(0.0);
+
+    uint baseIdx = gid * workgroupSize * pointsPerThread + threadID * pointsPerThread;
+
+    //this loop sums 4 points per threadID
+    for (uint p = 0u; p < pointsPerThread; ++p)
+    {
+        uint ptIdx = baseIdx + p;
+        if (ptIdx >= uNPoints) break;
+
+        b0_local += inB.B[ptIdx * 2u + 0u];
+        b1_local += inB.B[ptIdx * 2u + 1u];
+    }
+
+    sharedB0[threadID]   = b0_local;
+    sharedB1[threadID]   = b1_local;
+
+    barrier();
+
+    // Parallel reduction (tree/binary reduction)
+    // Sum as pairs, for 256 entries, total of 128 sums on first iteration, then 64 ... etc.
+    //threadID = 0, workgroupsize = 256, stride = 128. sharedData [0] = sharedData[0] + sharedData[128]
+    //threadID = 1, workgroupsize = 256, stride = 128. sharedData [1] = sharedData[1] + sharedData[129]
+    //...
+    //threadID = 127, workgroupsize = 256, stride = 128. sharedData [127] = sharedData[127] + sharedData[255]
+    for (uint stride = workgroupSize >> 1u; stride > 0u; stride >>= 1u)
+    {
+        if (threadID < stride)
+        {
+            sharedB0[threadID]   += sharedB0[threadID + stride];
+            sharedB1[threadID]   += sharedB1[threadID + stride];
+        }
+        barrier();
+    }
+
+    if (threadID == 0u)
+    {
+        outBLevel.B[0] = sharedB0[0];
+        outBLevel.B[1] = sharedB1[0];
+    }
+}

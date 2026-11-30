@@ -1,0 +1,121 @@
+%YAML:1.0
+
+#--------------------------------------------------------------------------------------------
+# viewer Parameters
+#--------------------------------------------------------------------------------------------
+GLideEngineParams.render: 1
+GLideEngineParams.render2D: 1
+GLideEngineParams.renderGrid: 1
+GLideEngineParams.maxCamFramesRender: 100
+GLideEngineParams.renderFireFrames: 1
+
+
+GLideEngineParams.logTiming: 0
+GLideEngineParams.mainWindowWidth: 1920  #1280,768  1920,1080
+GLideEngineParams.mainWindowHeight: 1080
+GLideEngineParams.sideWindowWidth: 640  #
+GLideEngineParams.sideWindowHeight: 480
+GLideEngineParams.scaleFactor: 1
+GLideEngineParams.cameraFollow: 1
+GLideEngineParams.followDistance: 6
+GLideEngineParams.followHeight: 3
+
+GLideEngineParams.bgColor: [0.1250,0.1250,0.250]
+#GLideEngineParams.bgColor: [1.0,1.0,1.0]
+GLideEngineParams.currentKeyFrameColor: [0.0,1.0,0.0]
+GLideEngineParams.allKeyFrameColor: [ 0.0,0.0,1.0]
+GLideEngineParams.tweenFrameDirectColor: [1.0,0.350,0.0]  #[1.0,0.350,0.0]
+GLideEngineParams.tweenFrameColor: [0.0,0.1,0.9]
+GLideEngineParams.mapPointsColor: [0.750,0.750,0.750]
+GLideEngineParams.mapPointsRefColor: [0.50,1.0,0.50]
+GLideEngineParams.featureLinesColor: [0.0,1.0,0.0]
+
+GLideEngineParams.gridHeight: 0.0
+GLideEngineParams.gridMainSize: 10
+GLideEngineParams.gridSecSize: 5
+GLideEngineParams.gridMainColor: [0.25,0.25,0.25]
+GLideEngineParams.gridSecColor: [0.25,0.25,0.25]
+
+
+GLideEngineParams.windowFramesTitle: GLidE-SLAM GL Accelerated Indirect Direct
+GLideEngineParams.windowMapTitle: GLidE-SLAM 3D Map
+GLideEngineParams.mouseMoveFactor: 1
+GLideEngineParams.fov: 90
+GLideEngineParams.far: 1000
+GLideEngineParams.near: 1
+GLideEngineParams.featuresMaxDepth: 100
+#--------------------------------------------------------------------------------------------
+# Direct Tracking Parameters
+#--------------------------------------------------------------------------------------------
+
+DirTrackParams.fx: 535.4
+DirTrackParams.fy: 539.2
+DirTrackParams.cx: 320.1
+DirTrackParams.cy: 247.6
+DirTrackParams.k1: 0.0
+DirTrackParams.k2: 0.0
+DirTrackParams.p1: 0.0
+DirTrackParams.p2: 0.0
+DirTrackParams.k3: 0.0
+
+#FIXED
+DirTrackParams.runDirectTracking: 1
+DirTrackParams.scaleFactor:     1.2
+DirTrackParams.useUndistort: 1
+DirTrackParams.maxPoints: 1024
+DirTrackParams.enableAlign: 1
+DirTrackParams.epsNorm: 0.0001
+DirTrackParams.minPoints: 20
+DirTrackParams.maxIterations: 4
+DirTrackParams.maxDivCount: 2
+DirTrackParams.searchThreshold: [0.012, 0.018, 0.025, 0.035, 0.035, 0.035, 0.035, 0.035]
+DirTrackParams.rejectThreshold: [0.025, 0.035, 0.05, 0.07, 0.09, 0.11, 0.11, 0.11]
+
+
+#Vicon
+#DirTrackParams.huberK: 1
+#DirTrackParams.nLevels:           8
+#DirTrackParams.patchSize:         7
+#
+#DirTrackParams.maxBadChi2: 0.0035
+#DirTrackParams.maxDegradedChi2: 0.0025
+#
+#DirTrackParams.gradEnergyMin: 0.00001
+#DirTrackParams.maxWarmup: 2
+#DirTrackParams.maxRecoveryFrames: 1
+#DirTrackParams.maxFramesDirect: 6
+#DirTrackParams.searchRadius: 5
+#DirTrackParams.maxShift:        [3,   3.5,   4,   5.0,   5,   5.5,   5.0,   5.0]
+
+#tum
+#DirTrackParams.huberK: 1
+#DirTrackParams.nLevels:           6
+#DirTrackParams.patchSize:         7
+#
+#DirTrackParams.maxBadChi2: 0.005
+#DirTrackParams.maxDegradedChi2: 0.0035
+#
+#DirTrackParams.gradEnergyMin: 0.00025
+#DirTrackParams.maxWarmup: 2
+#DirTrackParams.maxRecoveryFrames: 1
+#DirTrackParams.maxFramesDirect: 6
+#DirTrackParams.searchRadius: 4
+#DirTrackParams.maxShift:        [3,   3.5,   4.5,   5.0,   5.0,   5.0,   5.0,   5.0]
+#
+#EUROC
+DirTrackParams.huberK: 0.2
+DirTrackParams.nLevels:          6
+DirTrackParams.patchSize:         11
+
+DirTrackParams.maxBadChi2: 0.0035
+DirTrackParams.maxDegradedChi2: 0.0025
+#
+DirTrackParams.gradEnergyMin: 0.000075
+DirTrackParams.maxWarmup: 30
+DirTrackParams.maxRecoveryFrames: 1
+DirTrackParams.maxFramesDirect: 8
+DirTrackParams.searchRadius: 5
+DirTrackParams.maxShift:        [3,   3.5,   4,   5.0,   5,   5.5,   5.0,   5.0]
+
+DirTrackParams.maxShift:        [2.5,   3.0,   3.5,   4.0,   5.0,   6.0,   8.0,   8.0]
+DirTrackParams.maxShift:        [3.5, 4.5, 5, 5, 5.0, 8.0, 8.0, 8.0]

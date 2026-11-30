@@ -1,0 +1,86 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+#version 310 es
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+uniform int uPatchSize;
+uniform int uNPoints;
+uniform uint uDisplayMode;
+uniform float uMaxMSE;
+
+layout(binding = 1, rgba8) writeonly uniform highp image2D uOutputImage;
+layout(std430, binding = 6) readonly buffer VizPrecomputeBBuffer { vec4 data[]; } inPreComputeVizPatch;
+layout(std430, binding = 7) readonly buffer VizTrackBuffer { vec4 data[]; } inTrackVizPatch;
+
+void main()
+{
+    uint ptIndex = gl_GlobalInvocationID.x;
+    if (ptIndex >= uint(uNPoints))
+    return;
+
+    float u = 0.0;
+    float v = 0.0;
+    float isValid = 0.0;
+    float MSE = 0.0;
+    vec4 color = vec4(0.0,0.0,0.0,0.0);
+    if(uDisplayMode == 0u)
+    {
+        u = inPreComputeVizPatch.data[ptIndex].x;
+        v = inPreComputeVizPatch.data[ptIndex].y;
+        isValid = inPreComputeVizPatch.data[ptIndex].z;
+        if(isValid > 0.5)
+        {
+            color = vec4(0.0,1.0,0.0,0.0);
+        }
+    }
+
+    else if(uDisplayMode == 1u)
+    {
+        u = inTrackVizPatch.data[ptIndex].x;
+        v = inTrackVizPatch.data[ptIndex].y;
+        isValid = inTrackVizPatch.data[ptIndex].z;
+        MSE = inTrackVizPatch.data[ptIndex].w;
+
+        if(isValid > 0.5)
+        {
+            float normalizedChi = clamp(MSE / uMaxMSE, 0.0, 1.0);
+            float r = min(1.0, normalizedChi * 2.0);
+            float g = min(1.0, (1.0 - normalizedChi) * 2.0);
+            color = vec4(r,g,0.0,1.0);
+        }
+    }
+
+    float patchCenter = float(uPatchSize - 1) * 0.5;
+    int patchArea = uPatchSize * uPatchSize;
+
+    ivec2 sz = imageSize(uOutputImage);
+
+    for (int k = 0; k < uPatchSize; ++k)
+    {
+        for(int l = 0; l < uPatchSize; ++l)
+        {
+
+            int px = int(round(u + float(l) - patchCenter));
+            int py = int(round(v + float(k) - patchCenter));
+            ivec2 pix = ivec2(px, py);
+
+            if (pix.x < 0 || pix.y < 0 || pix.x >= sz.x || pix.y >= sz.y)
+            continue;
+
+            imageStore(uOutputImage, pix, color);
+        }
+    }
+}

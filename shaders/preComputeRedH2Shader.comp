@@ -1,0 +1,81 @@
+/*
+ * GLidE-SLAM - GL-accelerated Indirect-Direct Embedded SLAM
+ * Copyright (c) 2025 Carlos Pinheiro / University of Konstanz
+ *
+ * This file is part of GLidE-SLAM, released under the GNU General Public
+ * License version 3. See LICENSE for the full license text.
+ *
+ * Please cite: Carlos A. Pinheiro de Sousa, Heiko Hamann, and Oliver Deussen,
+ * GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM, IROS 2026.
+ * Paper: https://arxiv.org/abs/2607.16897
+ */
+
+/*
+
+This shader aggregates per-point H to per level H
+1) Each thread sums 4 points -> H_local[21].
+2) Store H_local into shared memory 21x256 table (rows= H[i], cols=[threadID]).
+3) Tree-reduce using threadIDs: final sum into single row i, col 0.
+4) Thread 0 writes the 21 floats to HLevel directly, we skip HPartial since we cap at 1000 map points.
+if the number increases, we might need two shader passes.
+
+*/
+
+#version 310 es
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+uniform uint uNumGroups;
+
+layout(std430, binding = 5) readonly buffer HpartialBuf { float Hpartial[]; };
+layout(std430, binding = 6) writeonly buffer HlevelBuf { float Hlevel[]; };
+
+// 21 * 256 = 5376 floats
+shared float sdata[21u * 256u];
+
+void main()
+{
+    const uint workgroupSize = 256u;
+    uint tid = gl_LocalInvocationID.x; // 0..255
+
+    float H_local[21];
+    for (uint i = 0u; i < 21u; ++i)
+        H_local[i] = 0.0;
+
+    // Each thread loads one or more partials (strided loading)
+    uint idx = tid;
+    while (idx < uNumGroups)
+    {
+        uint hBase = idx * 21u;
+        for (uint i = 0u; i < 21u; ++i)
+            H_local[i] += Hpartial[hBase + i];
+
+        idx += workgroupSize;
+    }
+
+    // Write to shared memory: i*256 + tid
+    for (uint i = 0u; i < 21u; ++i)
+    sdata[i * workgroupSize + tid] = H_local[i];
+
+    barrier();
+
+    // Parallel reduction
+    for (uint stride = workgroupSize >> 1u; stride > 0u; stride >>= 1u)
+    {
+        if (tid < stride)
+        {
+            for (uint i = 0u; i < 21u; ++i)
+            sdata[i * workgroupSize + tid] += sdata[i * workgroupSize + tid + stride];
+        }
+        barrier();
+    }
+
+    // Thread 0 writes final result
+    if (tid == 0u)
+    {
+        for (uint i = 0u; i < 21u; ++i)
+        Hlevel[i] = sdata[i * workgroupSize + 0u];
+    }
+}
